@@ -517,7 +517,16 @@ function renderAudit(unseen) {
   syncToolbarSep();
 }
 
+// Server reachability. The class alone drives the "offline" mark and the
+// dimmed list; CSS delays both by a few seconds so a quick server restart
+// doesn't flash them (a CSS delay, not a JS timer: Edge throttles timers in
+// this never-focused window).
+function renderConnection(up) {
+  document.body.classList.toggle("ws-down", !up);
+}
+
 connectWS({
+  onStatus: renderConnection,
   onAudit: renderAudit,
   onSnapshot: (list) => {
     sessions.clear();

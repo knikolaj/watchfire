@@ -20,7 +20,10 @@ Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/u
 # The installer takes it from the node on PATH at install time: after upgrading
 # node via nvm, re-run deploy/install.sh.
 ExecStart=@NODE_BIN@ index.js
-Restart=on-failure
+# `always`, not `on-failure`: earlyoom (and the kernel OOM path) stops the server
+# with SIGTERM, which systemd counts as a clean exit, so `on-failure` left it
+# down until someone noticed. `systemctl --user stop` still stops it for good.
+Restart=always
 RestartSec=2
 # Keep `watchfire logs` working by writing to the same file the CLI tails.
 StandardOutput=append:@HOME@/.watchfire/server.log

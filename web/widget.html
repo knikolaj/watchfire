@@ -54,7 +54,7 @@
     body.mode-mini    .scroll  { display: none; }
     body.mode-history .scroll  { display: none; }
 
-    /* Header: tabs on the left; ⚠ │ 🤖 and the mini-mode button on the right. */
+    /* Header: tabs on the left; offline · ⚠ │ 🤖 and the mini-mode button on the right. */
     .topbar {
       display: flex;
       gap: 4px;
@@ -113,6 +113,24 @@
       cursor: help;
     }
     .audit-warn[hidden] { display: none; }
+    /* Server unreachable (body.ws-down, from the socket state): a red mark and
+       a dimmed list, so a dead server doesn't pass for a quiet one. Both wait
+       3 s, so a routine server restart doesn't flash them. */
+    .server-off {
+      display: none;
+      height: 18px;
+      padding: 0 4px;
+      align-items: center;
+      font-size: 11px;
+      color: #e05555;
+      cursor: help;
+    }
+    body.ws-down .server-off { display: flex; animation: wf-late 3s steps(1, end) both; }
+    @keyframes wf-late { from { visibility: hidden; } to { visibility: visible; } }
+    .scroll, .history-body, .mini-bar { transition: opacity .2s; }
+    body.ws-down .scroll,
+    body.ws-down .history-body,
+    body.ws-down .mini-bar { opacity: .4; transition: opacity .3s 3s; }
     body.mode-mini .modebar { display: flex; }
     .mode-btn:hover { background: var(--bg-row-hover); color: var(--text); }
     .mode-btn.active { background: var(--bg-row); color: var(--text); }
@@ -476,6 +494,7 @@
     <button class="tab" data-tab="project" title="All chats, grouped by project">By project</button>
     <button class="tab" data-tab="time"    title="All chats, newest first">By time</button>
     <div class="tb-right">
+      <span class="server-off" title="Watchfire server is not reachable: this list may be stale and clicks won&#39;t work.&#10;Start it: systemctl --user start watchfire">● offline</span>
       <span class="audit-warn" id="auditWarn" hidden></span>
       <span class="tb-sep" id="tbSep" hidden></span>
       <button class="hs-toggle codex-toggle" id="codexToggle"
@@ -490,6 +509,7 @@
   </div>
   <!-- Mini mode has no header; this brings it back. -->
   <div class="modebar" id="modebar">
+    <span class="server-off" title="Watchfire server is not reachable: this list may be stale and clicks won&#39;t work.&#10;Start it: systemctl --user start watchfire">●</span>
     <span class="audit-warn" id="auditWarnMini" hidden></span>
     <button class="mode-btn" id="expandBtn" title="Back to the full view">▤</button>
   </div>
