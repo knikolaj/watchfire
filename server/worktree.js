@@ -49,6 +49,23 @@ function _readGitFile(p) {
 const SCRATCHPAD_RE = /\/claude-\d+\/[^/]+\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/scratchpad(?:\/|$)/;
 const parentCache = new Map();   // parent session id -> its cwd | null
 
+// The first "cwd" sits near the top of a transcript, and transcripts run to
+// hundreds of MB — read only the head (state files are tiny anyway).
+const HEAD_BYTES = 200_000;
+function readHead(p) {
+  let fd;
+  try {
+    fd = fssync.openSync(p, "r");
+    const buf = Buffer.alloc(HEAD_BYTES);
+    const n = fssync.readSync(fd, buf, 0, HEAD_BYTES, 0);
+    return buf.toString("utf-8", 0, n);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) fssync.closeSync(fd);
+  }
+}
+
 /** Folder of the Claude session whose scratchpad holds `cwd`; null otherwise.
  *  Looks at the parent's watchfire state file, then its transcript. */
 export function scratchpadParentCwd(cwd, opts = {}) {
@@ -57,7 +74,7 @@ export function scratchpadParentCwd(cwd, opts = {}) {
   const id = m[1];
   const useCache = !opts.readFile;
   if (useCache && parentCache.has(id)) return parentCache.get(id);
-  const read = opts.readFile ?? ((p) => { try { return fssync.readFileSync(p, "utf-8"); } catch { return null; } });
+  const read = opts.readFile ?? readHead;
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".watchfire", "sessions");
   const projectsDir = opts.projectsDir ?? path.join(os.homedir(), ".claude", "projects");
   let parent = null;
@@ -67,7 +84,7 @@ export function scratchpadParentCwd(cwd, opts = {}) {
     // right before the id; its lines carry "cwd".
     const encoded = cwd.slice(0, m.index + m[0].length).split("/").slice(-3)[0];
     const text = read(path.join(projectsDir, encoded, `${id}.jsonl`)) || "";
-    const c = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(text.slice(0, 200_000));
+    const c = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(text.slice(0, HEAD_BYTES));
     if (c) { try { parent = JSON.parse(`"${c[1]}"`); } catch {} }
   }
   if (useCache && parent) parentCache.set(id, parent);

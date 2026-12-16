@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import chokidar from "chokidar";
 import { WebSocketServer } from "ws";
 
-import { listChatsForCwd, listAllChats, extractCodexTranscriptMeta } from "./chats.js";
+import { listChatsForCwd, listAllChats, extractCodexTranscriptMeta, claudeTranscriptNames } from "./chats.js";
 import { prePruneBoot, pruneOrphanedSessions, pruneSupersededSessions } from "./prune.js";
 import { findUnseenSessions, listOpenSessions } from "./audit.js";
 import { projectRootOf } from "./worktree.js";
@@ -128,17 +128,9 @@ async function readState(id) {
 
 // Name + folder of a Codex session straight from its rollout, for sessions the
 // hook hasn't reported yet (Codex fires none on `resume` until the first
-// message). Rollouts run to tens of MB, so cache by path + mtime.
-const rolloutMetaCache = new Map();   // path -> { mtimeMs, meta }
-async function rolloutMeta(file) {
-  let st;
-  try { st = await fs.stat(file); } catch { return null; }
-  const hit = rolloutMetaCache.get(file);
-  if (hit && hit.mtimeMs === st.mtimeMs) return hit.meta;
-  const meta = await extractCodexTranscriptMeta(file).catch(() => null);
-  rolloutMetaCache.set(file, { mtimeMs: st.mtimeMs, meta });
-  return meta;
-}
+// message). Rollouts run to tens of MB; extractCodexTranscriptMeta parses only
+// what was added since its last call.
+const rolloutMeta = (file) => extractCodexTranscriptMeta(file).catch(() => null);
 
 /** listOpenSessions, plus herdr panes found by title for Codex sessions the
  *  process check couldn't place (a fresh `codex` — see matchPanesByTitle). */
@@ -379,10 +371,8 @@ async function readAllSessions() {
 // Auto-generated topic name appears as:    {"type":"agent-name","agentName":"..."}
 // We take the last occurrence of either, preferring custom-title.
 //
-// Transcripts can grow large, so we cache by transcript path + mtime, and
-// only re-parse when the file changes.
-
-const nameCache = new Map();   // transcriptPath -> { mtimeMs, name }
+// Transcripts can grow to hundreds of MB; claudeTranscriptNames parses only
+// the bytes added since the last call (server/transcript-scan.js).
 
 async function resolveSessionName(session) {
   // An explicit name already on the state file is user intent — never
@@ -394,32 +384,9 @@ async function resolveSessionName(session) {
   // state file is stale (e.g. /rename'd right after a hook event).
   const tp = session.transcript_path;
   if (tp && session.agent !== "codex") {
-    let stat;
-    try { stat = await fs.stat(tp); } catch { stat = null; }
-    if (stat) {
-      const cached = nameCache.get(tp);
-      if (cached && cached.mtimeMs === stat.mtimeMs && cached.name) return cached.name;
-      let name = "";
-      try {
-        const raw = await fs.readFile(tp, "utf-8");
-        const lines = raw.split("\n");
-        let custom = "", agent = "";
-        for (let i = lines.length - 1; i >= 0; i--) {
-          const line = lines[i];
-          if (!line || line[0] !== "{") continue;
-          if (!custom && line.includes('"custom-title"')) {
-            try { const o = JSON.parse(line); if (o.customTitle) custom = o.customTitle; } catch {}
-          }
-          if (!agent && line.includes('"agent-name"')) {
-            try { const o = JSON.parse(line); if (o.agentName) agent = o.agentName; } catch {}
-          }
-          if (custom && agent) break;
-        }
-        name = custom || agent || "";
-      } catch {}
-      nameCache.set(tp, { mtimeMs: stat.mtimeMs, name });
-      if (name) return name;
-    }
+    const names = await claudeTranscriptNames(tp).catch(() => null);
+    const name = names && (names.custom || names.agent);
+    if (name) return name;
   }
   // Fallback chain: first_prompt is the closest analogue to a "session
   // title" (matches Claude UI's session list and the agent's mental model

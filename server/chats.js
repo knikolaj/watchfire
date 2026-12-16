@@ -14,9 +14,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { createReadStream } from "node:fs";
-import readline from "node:readline";
 import { loadConfig, remapCwd } from "./config.js";
+import { createScanCache, scanJsonl } from "./transcript-scan.js";
 
 const DEFAULT_CLAUDE_PROJECTS = path.join(os.homedir(), ".claude", "projects");
 const DEFAULT_CODEX_SESSIONS  = path.join(os.homedir(), ".codex",  "sessions");
@@ -224,48 +223,56 @@ export async function buildCodexIndex(opts = {}) {
   return byCwd;
 }
 
-export async function extractClaudeTranscriptMeta(filePath) {
-  let raw;
-  try { raw = await fs.readFile(filePath, "utf-8"); } catch { return null; }
-  let custom = "";
-  let firstPrompt = "";
-  let cwd = "";
-  // Real conversation? A transcript with no user/assistant turn (e.g. an
-  // abandoned "bridge-session" stub that Claude leaves on disk) should not
-  // show up in History as a chat — return null so callers skip it.
-  let hasMessage = false;
-  // Context % comes from the LAST assistant message's `usage` block
-  // (= what the model just had in its window). Track the most recent we
-  // see; can't break early because we want the freshest one.
-  let lastUsage = null;
-  let lastModel = "";
-  // How the session was launched: "cli" = an interactive terminal, "sdk-*" =
-  // headless (`claude -p`, the Agent SDK — e.g. a bot calling Claude). Every
-  // record carries it; the first one is enough.
-  let entrypoint = "";
-  for (const line of raw.split("\n")) {
-    if (!line || line[0] !== "{") continue;
-    if (!entrypoint && line.includes('"entrypoint"')) {
-      try { const o = JSON.parse(line); if (typeof o.entrypoint === "string") entrypoint = o.entrypoint; } catch {}
+// What a Claude transcript tells us, gathered line by line (see
+// transcript-scan.js: each line may be fed twice, so fields are first-wins or
+// last-wins).
+const claudeParser = {
+  init: () => ({
+    // How the session was launched: "cli" = an interactive terminal, "sdk-*" =
+    // headless (`claude -p`, the Agent SDK — e.g. a bot calling Claude). Every
+    // record carries it; the first one is enough.
+    entrypoint: "",
+    custom: "",        // last {"type":"custom-title"} — the user's /rename
+    agentName: "",     // last {"type":"agent-name"} — Claude's own topic name
+    firstPrompt: "",
+    cwd: "",
+    // Real conversation? A transcript with no user/assistant turn (e.g. an
+    // abandoned "bridge-session" stub that Claude leaves on disk) should not
+    // show up in History as a chat.
+    hasMessage: false,
+    // Context % comes from the LAST assistant message's `usage` block
+    // (= what the model just had in its window).
+    lastUsage: null,
+    lastModel: "",
+  }),
+  line(s, line) {
+    if (!line || line[0] !== "{") return;
+    if (!s.entrypoint && line.includes('"entrypoint"')) {
+      try { const o = JSON.parse(line); if (typeof o.entrypoint === "string") s.entrypoint = o.entrypoint; } catch {}
     }
     if (line.includes('"custom-title"')) {
-      try { const o = JSON.parse(line); if (o.customTitle) custom = o.customTitle; } catch {}
+      try { const o = JSON.parse(line); if (o.customTitle) s.custom = o.customTitle; } catch {}
     }
-    if (!firstPrompt && line.includes('"user"')) {
+    if (line.includes('"agent-name"')) {
+      try { const o = JSON.parse(line); if (o.agentName) s.agentName = o.agentName; } catch {}
+    }
+    if (!s.firstPrompt && line.includes('"user"')) {
       try {
         const o = JSON.parse(line);
         if (o.type === "user") {
-          hasMessage = true;
+          s.hasMessage = true;
           // user entries carry the cwd directly — reliable source of truth,
           // since reverse-flattening the project dir name loses the
           // distinction between `/` and `-`.
-          if (!cwd && typeof o.cwd === "string") cwd = o.cwd;
+          if (!s.cwd && typeof o.cwd === "string") s.cwd = o.cwd;
           const m = o.message || {};
-          if (typeof m.content === "string") firstPrompt = m.content;
+          let text = "";
+          if (typeof m.content === "string") text = m.content;
           else if (Array.isArray(m.content)) {
             const t = m.content.find(b => b && b.type === "text");
-            if (t) firstPrompt = t.text || "";
+            if (t) text = t.text || "";
           }
+          s.firstPrompt = text.slice(0, 200);
         }
       } catch {}
     }
@@ -274,26 +281,40 @@ export async function extractClaudeTranscriptMeta(filePath) {
         const o = JSON.parse(line);
         const msg = o.message || {};
         if (o.type === "assistant" && msg.usage) {
-          hasMessage = true;
+          s.hasMessage = true;
           // Claude Code's own notices ("You've hit your session limit", API
           // errors) are assistant messages from the pseudo-model "<synthetic>"
           // with all-zero usage — not a model turn, so not the context reading.
           if (msg.model !== "<synthetic>") {
-            lastUsage = msg.usage;
-            if (msg.model) lastModel = msg.model;
+            s.lastUsage = msg.usage;
+            if (msg.model) s.lastModel = msg.model;
           }
         }
       } catch {}
     }
-  }
-  if (!hasMessage) return null;   // empty stub — not a real chat
-  const out = { name: custom, first_prompt: firstPrompt.slice(0, 200), cwd, source: entrypoint };
-  if (lastUsage) {
+  },
+};
+const claudeScanCache = createScanCache();
+
+/** { custom, agent } names from a Claude transcript ("" when absent), or null
+ *  if it can't be read. Cheap to call often: only new bytes are parsed. */
+export async function claudeTranscriptNames(filePath) {
+  const r = await scanJsonl(filePath, claudeParser, claudeScanCache);
+  return r && { custom: r.state.custom, agent: r.state.agentName };
+}
+
+export async function extractClaudeTranscriptMeta(filePath) {
+  const r = await scanJsonl(filePath, claudeParser, claudeScanCache);
+  if (!r) return null;
+  const s = r.state;
+  if (!s.hasMessage) return null;   // empty stub — not a real chat
+  const out = { name: s.custom, first_prompt: s.firstPrompt, cwd: s.cwd, source: s.entrypoint };
+  if (s.lastUsage) {
     out.context_tokens =
-        (Number(lastUsage.input_tokens) || 0)
-      + (Number(lastUsage.cache_creation_input_tokens) || 0)
-      + (Number(lastUsage.cache_read_input_tokens) || 0);
-    out.context_limit = modelLimit(lastModel);
+        (Number(s.lastUsage.input_tokens) || 0)
+      + (Number(s.lastUsage.cache_creation_input_tokens) || 0)
+      + (Number(s.lastUsage.cache_read_input_tokens) || 0);
+    out.context_limit = modelLimit(s.lastModel);
   }
   return out;
 }
@@ -304,33 +325,104 @@ export async function extractClaudeTranscriptMeta(filePath) {
 // the rollout file until we find the index (in prod it's 4 levels up, at
 // ~/.codex/; a tmp test dir can drop it right beside the rollout). Append log,
 // so the last matching line wins. "" if no index or no match.
+const codexIndexCache = new Map();   // index path -> { size, mtimeMs, names: Map(id -> name) }
+
+async function codexIndexNames(indexPath) {
+  const st = await fs.stat(indexPath);   // throws if absent — caller walks up
+  const hit = codexIndexCache.get(indexPath);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.names;
+  const names = new Map();
+  for (const line of (await fs.readFile(indexPath, "utf-8")).split("\n")) {
+    const t = line.trim();
+    if (!t || t[0] !== "{") continue;
+    try {
+      const o = JSON.parse(t);
+      if (o.id && o.thread_name && String(o.thread_name).trim()) names.set(o.id, String(o.thread_name).trim());
+    } catch {}
+  }
+  codexIndexCache.set(indexPath, { size: st.size, mtimeMs: st.mtimeMs, names });
+  return names;
+}
+
 async function codexIndexName(session_id, filePath) {
   let dir = path.dirname(path.resolve(filePath));
   for (let i = 0; i < 8; i++) {
-    let data;
+    let names;
     try {
-      data = await fs.readFile(path.join(dir, "session_index.jsonl"), "utf-8");
+      names = await codexIndexNames(path.join(dir, "session_index.jsonl"));
     } catch {
       const parent = path.dirname(dir);
       if (parent === dir) break;   // hit filesystem root
       dir = parent;
       continue;
     }
-    let name = "";
-    for (const line of data.split("\n")) {
-      const s = line.trim();
-      if (!s || s[0] !== "{" || !s.includes(session_id)) continue;
-      try {
-        const o = JSON.parse(s);
-        if (o.id === session_id && o.thread_name && String(o.thread_name).trim()) {
-          name = String(o.thread_name).trim();
-        }
-      } catch {}
-    }
-    return name;
+    return names.get(session_id) || "";
   }
   return "";
 }
+
+const codexParser = {
+  init: () => ({
+    cwd: "",
+    source: "",          // session_meta.source — transport, see below
+    originator: "",      // session_meta.originator — who started it
+    firstPrompt: "",
+    threadName: "",      // last thread_name_updated wins (Codex /rename)
+    lastTokenInfo: null, // last event_msg.token_count.info — current context fullness
+  }),
+  line(s, line) {
+    if (!line || line[0] !== "{") return;
+    if (!s.cwd && line.includes('"session_meta"')) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "session_meta" && o.payload && o.payload.cwd) {
+          s.cwd = String(o.payload.cwd).trim();
+          // source is "cli" for interactive codex; a string ("exec"/"vscode")
+          // for tool-spawned rescue/companion; or an object
+          // ({ subagent: { thread_spawn: … } }) for codex's own sub-agent
+          // threads. Normalize an object to its top-level key ("subagent") so
+          // the value stays a clean, comparable string — anything != "cli"
+          // is hidden from History by default.
+          const src = o.payload.source;
+          if (src != null) {
+            s.source = typeof src === "string" ? src.trim() : (Object.keys(src)[0] || "object");
+          }
+          if (typeof o.payload.originator === "string") s.originator = o.payload.originator.trim();
+        }
+      } catch {}
+    }
+    // Older Codex versions stashed cwd inside the env-context user msg.
+    if (!s.cwd && line.includes("<cwd>")) {
+      const cm = line.match(/<cwd>([^<]+)<\/cwd>/);
+      if (cm) s.cwd = cm[1].trim();
+    }
+    if (!s.firstPrompt && line.includes('"user_message"')) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "event_msg" && o.payload && o.payload.type === "user_message") {
+          s.firstPrompt = (o.payload.message || "").trim().slice(0, 200);
+        }
+      } catch {}
+    }
+    if (line.includes('"thread_name_updated"')) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "event_msg" && o.payload && o.payload.type === "thread_name_updated" && o.payload.thread_name) {
+          s.threadName = String(o.payload.thread_name).trim();
+        }
+      } catch {}
+    }
+    if (line.includes('"token_count"')) {
+      try {
+        const o = JSON.parse(line);
+        if (o.type === "event_msg" && o.payload && o.payload.type === "token_count" && o.payload.info) {
+          s.lastTokenInfo = o.payload.info;
+        }
+      } catch {}
+    }
+  },
+};
+const codexScanCache = createScanCache();
 
 export async function extractCodexTranscriptMeta(filePath) {
   // session_id from filename: rollout-…-<UUID>.jsonl. Anchor to UUID
@@ -342,78 +434,12 @@ export async function extractCodexTranscriptMeta(filePath) {
   if (!m) return null;
   const session_id = m[1];
 
-  let stat;
-  try { stat = await fs.stat(filePath); } catch { return null; }
-
-  // Stream line-by-line — session_meta carries the full Codex system
-  // prompt and easily exceeds 64KB, so a fixed-byte slice would chop it
-  // mid-string and break JSON.parse.
-  let cwd = "";
-  let source = "";                 // session_meta.source — transport, see below
-  let originator = "";             // session_meta.originator — who started it
-  let firstPrompt = "";
-  let threadName = "";              // last thread_name_updated wins (Codex /rename)
-  let lastTokenInfo = null;        // last event_msg.token_count.info we see
-  const stream = createReadStream(filePath, { encoding: "utf-8" });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of rl) {
-      if (!line || line[0] !== "{") continue;
-      if (!cwd && line.includes('"session_meta"')) {
-        try {
-          const o = JSON.parse(line);
-          if (o.type === "session_meta" && o.payload && o.payload.cwd) {
-            cwd = String(o.payload.cwd).trim();
-            // source is "cli" for interactive codex; a string ("exec"/"vscode")
-            // for tool-spawned rescue/companion; or an object
-            // ({ subagent: { thread_spawn: … } }) for codex's own sub-agent
-            // threads. Normalize an object to its top-level key ("subagent") so
-            // the value stays a clean, comparable string — anything != "cli"
-            // is hidden from History by default.
-            const s = o.payload.source;
-            if (s != null) {
-              source = typeof s === "string" ? s.trim() : (Object.keys(s)[0] || "object");
-            }
-            if (typeof o.payload.originator === "string") originator = o.payload.originator.trim();
-          }
-        } catch {}
-      }
-      // Older Codex versions stashed cwd inside the env-context user msg.
-      if (!cwd && line.includes("<cwd>")) {
-        const cm = line.match(/<cwd>([^<]+)<\/cwd>/);
-        if (cm) cwd = cm[1].trim();
-      }
-      if (!firstPrompt && line.includes('"user_message"')) {
-        try {
-          const o = JSON.parse(line);
-          if (o.type === "event_msg" && o.payload && o.payload.type === "user_message") {
-            firstPrompt = (o.payload.message || "").trim();
-          }
-        } catch {}
-      }
-      if (line.includes('"thread_name_updated"')) {
-        try {
-          const o = JSON.parse(line);
-          if (o.type === "event_msg" && o.payload && o.payload.type === "thread_name_updated" && o.payload.thread_name) {
-            threadName = String(o.payload.thread_name).trim();
-          }
-        } catch {}
-      }
-      // Track token_count for context %. Can't break early — we want the
-      // LAST one (current context fullness), so scan to end.
-      if (line.includes('"token_count"')) {
-        try {
-          const o = JSON.parse(line);
-          if (o.type === "event_msg" && o.payload && o.payload.type === "token_count" && o.payload.info) {
-            lastTokenInfo = o.payload.info;
-          }
-        } catch {}
-      }
-    }
-  } finally {
-    rl.close();
-    stream.destroy();
-  }
+  // Line by line (session_meta carries the full Codex system prompt and
+  // easily exceeds 64KB), and only the bytes added since the last call.
+  const r = await scanJsonl(filePath, codexParser, codexScanCache);
+  if (!r) return null;
+  const stat = r.st;
+  const { cwd, source, originator, firstPrompt, threadName, lastTokenInfo } = r.state;
   if (!cwd) return null;
   const indexName = await codexIndexName(session_id, filePath);
   const out = {
@@ -421,7 +447,7 @@ export async function extractCodexTranscriptMeta(filePath) {
     cwd,
     agent: "codex",
     name: indexName || threadName,
-    first_prompt: firstPrompt.slice(0, 200),
+    first_prompt: firstPrompt,
     last_modified: stat.mtimeMs,
     // Who started the session and how — the widget's service filter uses
     // both (see isServiceSession). `originator` is the reliable one: Codex run
