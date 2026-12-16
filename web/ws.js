@@ -13,8 +13,12 @@
 // slow interval as a floor, and reopens only when the socket is not already
 // live — so it heals on its own the moment you glance at it, without ever
 // stacking duplicate sockets.
+//
+// onStatus(up) reports whether the server is reachable: true when a socket
+// opens, false when the live one closes (or a reconnect attempt fails), so the
+// widget can say the list is stale instead of silently freezing.
 
-export function connectWS({ onSnapshot, onUpsert, onRemove, onAudit }) {
+export function connectWS({ onSnapshot, onUpsert, onRemove, onAudit, onStatus }) {
   let ws = null;
   let reconnectTimer = null;
 
@@ -25,16 +29,23 @@ export function connectWS({ onSnapshot, onUpsert, onRemove, onAudit }) {
     if (isLive()) return; // already connecting/open — don't stack sockets
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
-    ws = new WebSocket(`ws://${location.host}`);
-    ws.onmessage = (e) => {
+    const sock = new WebSocket(`ws://${location.host}`);
+    ws = sock;
+    sock.onopen = () => { if (sock === ws) onStatus?.(true); };
+    sock.onmessage = (e) => {
       const msg = JSON.parse(e.data);
       if (msg.type === "snapshot")             onSnapshot(msg.sessions);
       else if (msg.type === "session_removed") onRemove(msg.session_id);
       else if (msg.type === "audit")           onAudit?.(msg.unseen || []);
       else if (msg.session)                    onUpsert(msg.session);
     };
-    ws.onclose = () => { reconnectTimer = setTimeout(open, 1000); };
-    ws.onerror = () => {}; // close fires after error; reconnect is handled there
+    // A socket the watchdog already replaced must not report the new one down.
+    sock.onclose = () => {
+      if (sock !== ws) return;
+      onStatus?.(false);
+      reconnectTimer = setTimeout(open, 1000);
+    };
+    sock.onerror = () => {}; // close fires after error; reconnect is handled there
   }
 
   // Reopen if the socket died while the window was suspended and its reconnect

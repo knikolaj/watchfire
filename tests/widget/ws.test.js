@@ -17,10 +17,10 @@ class FakeWS {
   constructor(url) {
     this.url = url;
     this.readyState = FakeWS.CONNECTING;
-    this.onmessage = this.onclose = this.onerror = null;
+    this.onopen = this.onmessage = this.onclose = this.onerror = null;
     FakeWS.instances.push(this);
   }
-  _open() { this.readyState = FakeWS.OPEN; }
+  _open() { this.readyState = FakeWS.OPEN; if (this.onopen) this.onopen(); }
   _close() { this.readyState = FakeWS.CLOSED; if (this.onclose) this.onclose(); }
 }
 
@@ -121,5 +121,34 @@ test("snapshot / upsert / remove messages are routed by type", async () => {
     assert.deepEqual(seen.snap, [1, 2]);
     assert.equal(seen.rm, "x");
     assert.deepEqual(seen.up, { session_id: "y" });
+  });
+});
+
+test("onStatus reports the server up on open and down on close", async () => {
+  await withEnv(async ({ connectWS, winBus }) => {
+    const seen = [];
+    connectWS({ onSnapshot() {}, onUpsert() {}, onRemove() {}, onStatus: (up) => seen.push(up) });
+    FakeWS.instances[0]._open();
+    FakeWS.instances[0]._close();          // server died
+    winBus._fire("focus");                 // watchdog retries...
+    FakeWS.instances[1]._close();          // ...and the attempt fails: still down
+    winBus._fire("focus");
+    FakeWS.instances[2]._open();           // server is back
+    assert.deepEqual(seen, [true, false, false, true]);
+  });
+});
+
+test("a replaced socket closing late does not report the live one down", async () => {
+  await withEnv(async ({ connectWS, winBus }) => {
+    const seen = [];
+    connectWS({ onSnapshot() {}, onUpsert() {}, onRemove() {}, onStatus: (up) => seen.push(up) });
+    const old = FakeWS.instances[0];
+    old._open();
+    old.readyState = FakeWS.CLOSING;       // closing, but onclose not fired yet
+    winBus._fire("focus");                 // watchdog replaces it
+    FakeWS.instances[1]._open();
+    old._close();                          // the stale close arrives late
+    assert.deepEqual(seen, [true, true]);
+    assert.equal(FakeWS.instances.length, 2, "no extra reconnect from the stale socket");
   });
 });
