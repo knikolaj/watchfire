@@ -223,9 +223,12 @@ export async function buildCodexIndex(opts = {}) {
   return byCwd;
 }
 
+// A short piece of a long string is, in V8, a view that keeps the whole
+// original alive. Cached parser state lives as long as the server, so copy.
+const own = (s) => Buffer.from(s, "utf8").toString("utf8");
+
 // What a Claude transcript tells us, gathered line by line (see
-// transcript-scan.js: each line may be fed twice, so fields are first-wins or
-// last-wins).
+// transcript-scan.js: state is flat, fields are assigned, never mutated).
 const claudeParser = {
   init: () => ({
     // How the session was launched: "cli" = an interactive terminal, "sdk-*" =
@@ -272,7 +275,7 @@ const claudeParser = {
             const t = m.content.find(b => b && b.type === "text");
             if (t) text = t.text || "";
           }
-          s.firstPrompt = text.slice(0, 200);
+          s.firstPrompt = own(text.slice(0, 200));
         }
       } catch {}
     }
@@ -394,13 +397,13 @@ const codexParser = {
     // Older Codex versions stashed cwd inside the env-context user msg.
     if (!s.cwd && line.includes("<cwd>")) {
       const cm = line.match(/<cwd>([^<]+)<\/cwd>/);
-      if (cm) s.cwd = cm[1].trim();
+      if (cm) s.cwd = own(cm[1].trim());
     }
     if (!s.firstPrompt && line.includes('"user_message"')) {
       try {
         const o = JSON.parse(line);
         if (o.type === "event_msg" && o.payload && o.payload.type === "user_message") {
-          s.firstPrompt = (o.payload.message || "").trim().slice(0, 200);
+          s.firstPrompt = own((o.payload.message || "").trim().slice(0, 200));
         }
       } catch {}
     }

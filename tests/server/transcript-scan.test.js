@@ -14,10 +14,11 @@ function tmpFile(name = "t.jsonl") {
   return path.join(dir, name);
 }
 
-// Records every line it is fed; `last` is a last-wins field.
+// Records every line it is fed; `last` is a last-wins field. Assigns, never
+// mutates (the scanner applies an unterminated line to a shallow copy).
 const spy = {
   init: () => ({ fed: [], last: "" }),
-  line(s, text) { s.fed.push(text); if (text) s.last = text; },
+  line(s, text) { s.fed = [...s.fed, text]; if (text) s.last = text; },
 };
 
 test("first scan feeds every line; an unchanged file is not read again", async () => {
@@ -41,16 +42,43 @@ test("an append feeds only the new lines", async () => {
   assert.equal(r.state.last, "c");
 });
 
-test("a last line without newline is fed, then fed again once complete", async () => {
+test("a last line without newline shows in the result but never enters the cached state", async () => {
   const f = tmpFile();
   fs.writeFileSync(f, "a\npart");
   const cache = createScanCache();
   const r1 = await scanJsonl(f, spy, cache);
   assert.deepEqual(r1.state.fed, ["a", "part"]);
+  const again = await scanJsonl(f, spy, cache);
+  assert.deepEqual(again.state.fed, ["a", "part"], "unchanged file: same view");
   fs.appendFileSync(f, "ial\nz\n");
   const r2 = await scanJsonl(f, spy, cache);
-  assert.deepEqual(r2.state.fed, ["a", "part", "partial", "z"]);
+  assert.deepEqual(r2.state.fed, ["a", "partial", "z"]);
   assert.equal(r2.state.last, "z");
+});
+
+test("a same-size rewrite in place is parsed from scratch, even with the tail unchanged", async () => {
+  const f = tmpFile();
+  const tail = "z".repeat(100) + "\n";      // longer than the signature window
+  fs.writeFileSync(f, "alpha\n" + tail);
+  const cache = createScanCache();
+  await scanJsonl(f, spy, cache);
+  fs.writeFileSync(f, "bravo\n" + tail);
+  const later = new Date(Date.now() + 5000);
+  fs.utimesSync(f, later, later);
+  const r = await scanJsonl(f, spy, cache);
+  assert.deepEqual(r.state.fed, ["bravo", tail.trimEnd()]);
+});
+
+test("a longer rewrite that changes bytes inside the signature window is parsed from scratch", async () => {
+  const f = tmpFile();
+  const pad = "p".repeat(100);
+  fs.writeFileSync(f, `one\n${pad}\n`);
+  const cache = createScanCache();
+  await scanJsonl(f, spy, cache);
+  fs.writeFileSync(f, `two\n${pad.slice(0, 50)}X${pad.slice(51)}\nmore\n`);
+  const r = await scanJsonl(f, spy, cache);
+  assert.equal(r.state.fed[0], "two");
+  assert.equal(r.state.fed.length, 3);
 });
 
 test("a rewritten file (same inode, longer, different bytes) is parsed from scratch", async () => {
