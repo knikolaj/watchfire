@@ -50,8 +50,11 @@ const SCRATCHPAD_RE = /\/claude-\d+\/[^/]+\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}
 const parentCache = new Map();   // parent session id -> its cwd | null
 
 // The first "cwd" sits near the top of a transcript, and transcripts run to
-// hundreds of MB — read only the head (state files are tiny anyway).
-const HEAD_BYTES = 200_000;
+// hundreds of MB — read only the head: 800 KB, enough for the first 200k
+// characters whatever the script (UTF-8 is at most 4 bytes a character).
+const HEAD_CHARS = 200_000;
+const HEAD_BYTES = 4 * HEAD_CHARS;
+function readWhole(p) { try { return fssync.readFileSync(p, "utf-8"); } catch { return null; } }
 function readHead(p) {
   let fd;
   try {
@@ -74,7 +77,8 @@ export function scratchpadParentCwd(cwd, opts = {}) {
   const id = m[1];
   const useCache = !opts.readFile;
   if (useCache && parentCache.has(id)) return parentCache.get(id);
-  const read = opts.readFile ?? readHead;
+  const read = opts.readFile ?? readWhole;          // the state file is tiny
+  const readTranscript = opts.readFile ?? readHead;
   const stateDir = opts.stateDir ?? path.join(os.homedir(), ".watchfire", "sessions");
   const projectsDir = opts.projectsDir ?? path.join(os.homedir(), ".claude", "projects");
   let parent = null;
@@ -83,8 +87,8 @@ export function scratchpadParentCwd(cwd, opts = {}) {
     // <projects>/<encoded>/<id>.jsonl — the encoded dir is the path segment
     // right before the id; its lines carry "cwd".
     const encoded = cwd.slice(0, m.index + m[0].length).split("/").slice(-3)[0];
-    const text = read(path.join(projectsDir, encoded, `${id}.jsonl`)) || "";
-    const c = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(text.slice(0, HEAD_BYTES));
+    const text = readTranscript(path.join(projectsDir, encoded, `${id}.jsonl`)) || "";
+    const c = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(text.slice(0, HEAD_CHARS));
     if (c) { try { parent = JSON.parse(`"${c[1]}"`); } catch {} }
   }
   if (useCache && parent) parentCache.set(id, parent);
