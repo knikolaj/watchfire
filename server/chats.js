@@ -171,22 +171,25 @@ export async function listClaudeChatsForCwd(cwd, opts = {}) {
   } catch {
     return [];
   }
-  const out = await Promise.all(files.map(async (f) => {
+  // One file at a time: a project can hold hundreds of transcripts, and a
+  // first (cold) pass over all of them at once would hold that many open files.
+  const out = [];
+  for (const f of files) {
     const fp = path.join(projDir, f);
     let stat;
-    try { stat = await fs.stat(fp); } catch { return null; }
+    try { stat = await fs.stat(fp); } catch { continue; }
     const meta = await extractClaudeTranscriptMeta(fp);
-    if (!meta) return null;   // empty/unreadable stub — skip
-    return {
+    if (!meta) continue;   // empty/unreadable stub — skip
+    out.push({
       session_id: f.replace(/\.jsonl$/, ""),
       cwd,
       agent: "claude",
       name: meta.name || "",
       first_prompt: meta.first_prompt || "",
       last_modified: stat.mtimeMs,
-    };
-  }));
-  return out.filter(Boolean);
+    });
+  }
+  return out;
 }
 
 export async function listCodexChatsForCwd(cwd, opts = {}) {
@@ -225,7 +228,8 @@ export async function buildCodexIndex(opts = {}) {
 
 // A short piece of a long string is, in V8, a view that keeps the whole
 // original alive. Cached parser state lives as long as the server, so copy.
-const own = (s) => Buffer.from(s, "utf8").toString("utf8");
+// UTF-16 round trip: exact, even for half an emoji cut at the slice end.
+const own = (s) => Buffer.from(s, "utf16le").toString("utf16le");
 
 // What a Claude transcript tells us, gathered line by line (see
 // transcript-scan.js: state is flat, fields are assigned, never mutated).
@@ -328,12 +332,13 @@ export async function extractClaudeTranscriptMeta(filePath) {
 // the rollout file until we find the index (in prod it's 4 levels up, at
 // ~/.codex/; a tmp test dir can drop it right beside the rollout). Append log,
 // so the last matching line wins. "" if no index or no match.
-const codexIndexCache = new Map();   // index path -> { size, mtimeMs, names: Map(id -> name) }
+const codexIndexCache = new Map();   // index path -> { key, names: Map(id -> name) }
 
 async function codexIndexNames(indexPath) {
   const st = await fs.stat(indexPath);   // throws if absent — caller walks up
+  const key = `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
   const hit = codexIndexCache.get(indexPath);
-  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.names;
+  if (hit && hit.key === key) return hit.names;
   const names = new Map();
   for (const line of (await fs.readFile(indexPath, "utf-8")).split("\n")) {
     const t = line.trim();
@@ -343,7 +348,7 @@ async function codexIndexNames(indexPath) {
       if (o.id && o.thread_name && String(o.thread_name).trim()) names.set(o.id, String(o.thread_name).trim());
     } catch {}
   }
-  codexIndexCache.set(indexPath, { size: st.size, mtimeMs: st.mtimeMs, names });
+  codexIndexCache.set(indexPath, { key, names });
   return names;
 }
 
