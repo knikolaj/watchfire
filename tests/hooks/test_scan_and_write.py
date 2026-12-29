@@ -235,3 +235,28 @@ def test_bad_agent_flag_exits_zero(monkeypatch, isolated_home):
     monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
     monkeypatch.setattr("sys.argv", ["emit_state.py", "--agent", "nonsense"])
     assert emit_state.run() == 0
+
+
+def test_empty_usage_block_is_not_a_turn(run_hook, tmp_path):
+    fp = tmp_path / "t.jsonl"
+    fp.write_text(_turn(300) + _line({"type": "assistant", "message": {"model": "claude-opus-4-7", "usage": {}}}))
+    assert run_hook(_claude_payload(fp))["context_tokens"] == 300
+
+
+def test_failure_after_the_scan_keeps_the_bytes_for_next_time(run_hook, state_dir, tmp_path, monkeypatch):
+    fp = tmp_path / "t.jsonl"
+    fp.write_text(_line({"type": "user", "message": {"content": "first"}}) + _turn(5))
+    real = emit_state.ClaudeTranscript.usage
+    monkeypatch.setattr(emit_state.ClaudeTranscript, "usage", lambda self: 1 / 0)
+    s1 = run_hook(_claude_payload(fp))
+    assert s1["status"] == "working" and "_scan" not in s1
+    monkeypatch.setattr(emit_state.ClaudeTranscript, "usage", real)
+    s2 = run_hook(_claude_payload(fp))
+    assert (s2["first_prompt"], s2["context_tokens"]) == ("first", 5)
+
+
+def test_codex_payload_model_applies_at_once(run_hook, tmp_path):
+    base = {"session_id": "s-cm", "cwd": "/x"}
+    run_hook({**base, "hook_event_name": "SessionStart", "model": "gpt-a"}, agent="codex")
+    s = run_hook({**base, "hook_event_name": "PreToolUse", "model": "gpt-b"}, agent="codex")
+    assert s["model"] == "gpt-b"

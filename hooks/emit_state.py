@@ -346,7 +346,7 @@ class ClaudeTranscript:
         notice (see SYNTHETIC_MODEL)."""
         obj = _loads(raw)
         msg = obj.get("message") if isinstance(obj, dict) else None
-        if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+        if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict) or not msg["usage"]:
             return None
         if msg.get("model") == SYNTHETIC_MODEL:
             return None
@@ -513,7 +513,7 @@ def codex_index_name(transcript_path: str) -> str | None:
     try:
         with open(os.path.join(home, "session_index.jsonl"), "r", encoding="utf-8") as f:
             data = f.read()
-    except OSError:
+    except (OSError, ValueError):   # ValueError: half-written UTF-8 mid-append
         return None
     name = None
     for line in data.splitlines():
@@ -655,9 +655,11 @@ def main() -> int:
         state.pop("herdr_pane_id", None)
     if transcript_path:
         state["transcript_path"] = transcript_path
-    # The payload's `model` is unreliable (some sessions never carry it); the
-    # transcript's, set below, wins. The payload fills in until it has one.
-    if payload.get("model") and not state.get("model"):
+    # Claude's payload `model` is unreliable (some sessions never carry it):
+    # the transcript's, set below, wins, and the payload only fills in until
+    # there is one. Codex's payload carries the current model on every event,
+    # so it applies at once — a model switch shows before the next turn.
+    if payload.get("model") and (args.agent == "codex" or not state.get("model")):
         state["model"] = payload["model"]
 
     if event == "Notification":
@@ -744,9 +746,15 @@ def read_transcript(state: dict, transcript_path: str, agent: str) -> None:
     want_first = not state.get("first_prompt")
     reader = CodexTranscript(want_first) if agent == "codex" else ClaudeTranscript(want_first)
     scan = scan_transcript(transcript_path, state.get("_scan"), reader.line)
+    if agent == "codex":
+        # Codex names sessions via /rename: the central index first (newer
+        # Codex; readable even before the rollout is), else the in-transcript
+        # event (older). Checked on every non-light event so renames show soon.
+        tname = codex_index_name(transcript_path) or (reader.thread_name if scan else None)
+        if tname:
+            state["name"] = tname
     if scan is None:
         return      # unreadable, or failed partway: keep what we had
-    state["_scan"] = scan
     # Each field comes from the bytes read just now; when they don't carry
     # it, the value from an earlier event stays.
     usage = reader.usage()
@@ -755,17 +763,12 @@ def read_transcript(state: dict, transcript_path: str, agent: str) -> None:
     model = reader.model()
     if model:
         state["model"] = model
-    if agent == "codex":
-        # Codex names sessions via /rename: the central index first (newer
-        # Codex), else the in-transcript event (older). Checked on every
-        # non-light event so renames propagate quickly.
-        tname = codex_index_name(transcript_path) or reader.thread_name
-        if tname:
-            state["name"] = tname
-    elif reader.title:
+    if agent != "codex" and reader.title:
         state["name"] = reader.title
     if reader.first and want_first:
         state["first_prompt"] = reader.first
+    # Last: if anything above fails, these bytes are read again next time.
+    state["_scan"] = scan
 
 
 def log_error() -> None:
