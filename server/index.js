@@ -16,7 +16,7 @@ import chokidar from "chokidar";
 import { WebSocketServer } from "ws";
 
 import { listChatsForCwd, listAllChats, extractCodexTranscriptMeta, claudeTranscriptNames } from "./chats.js";
-import { prePruneBoot, pruneOrphanedSessions, pruneSupersededSessions } from "./prune.js";
+import { prePruneBoot, pruneOrphanedSessions, pruneSupersededSessions, pruneStaleTemps } from "./prune.js";
 import { findUnseenSessions, listOpenSessions } from "./audit.js";
 import { projectRootOf } from "./worktree.js";
 import {
@@ -439,6 +439,7 @@ await prePruneBoot(STATE_DIR, { onRemove: logPrune("boot") });
 async function sweep() {
   await pruneOrphanedSessions(STATE_DIR, { onRemove: logPrune("orphan") }).catch(() => 0);
   await pruneSupersededSessions(STATE_DIR, { onRemove: logPrune("superseded") }).catch(() => 0);
+  await pruneStaleTemps(STATE_DIR).catch(() => 0);
 }
 await sweep();
 // Re-check every 5 minutes so closed-but-not-rebooted sessions disappear

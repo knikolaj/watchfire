@@ -220,9 +220,27 @@ def terminal_title(base: str, model: str, status: str) -> str:
 SCAN_SIG_BYTES = 64
 
 
+def _resume_point(f, path: str, size: int, ino: int, prev) -> tuple[int, bytes]:
+    """(offset, signature) to continue from, or (0, b"") — for anything off
+    about `prev`: another file, a shrink, bytes that changed, or a record that
+    is malformed (an old or hand-edited state file)."""
+    try:
+        if not (isinstance(prev, dict) and prev.get("path") == path and prev.get("ino") == ino):
+            return 0, b""
+        offset, sig = prev.get("offset"), bytes.fromhex(prev.get("sig"))
+        if not (isinstance(offset, int) and len(sig) <= offset <= size and sig):
+            return 0, b""
+        f.seek(offset - len(sig))
+        return (offset, sig) if f.read(len(sig)) == sig else (0, b"")
+    except (TypeError, ValueError, OSError):
+        return 0, b""
+
+
 def scan_transcript(path: str, prev: dict | None, on_line) -> dict | None:
     """Feed each line (bytes) appended to `path` since the `prev` scan record
-    to on_line; return the new record, or None if the file can't be read."""
+    to on_line; return the new record, or None if the file can't be read.
+    A line on_line can't handle is skipped, so one odd record doesn't stop
+    every later event at the same place."""
     try:
         f = open(path, "rb")
     except OSError:
@@ -230,19 +248,14 @@ def scan_transcript(path: str, prev: dict | None, on_line) -> dict | None:
     with f:
         try:
             st = os.fstat(f.fileno())
-            offset, tail = 0, b""
-            if (isinstance(prev, dict) and prev.get("path") == path
-                    and prev.get("ino") == st.st_ino
-                    and isinstance(prev.get("offset"), int)
-                    and 0 < prev["offset"] <= st.st_size):
-                sig = bytes.fromhex(prev.get("sig") or "")
-                f.seek(prev["offset"] - len(sig))
-                if sig and f.read(len(sig)) == sig:
-                    offset, tail = prev["offset"], sig
+            offset, tail = _resume_point(f, path, st.st_size, st.st_ino, prev)
             f.seek(offset)
             done = offset
             for line in f:
-                on_line(line)
+                try:
+                    on_line(line)
+                except Exception:
+                    pass
                 if not line.endswith(b"\n"):
                     break           # unterminated last line: not counted as read
                 done += len(line)
@@ -260,6 +273,38 @@ def _loads(line: bytes):
         return None
 
 
+CANDIDATES = 16
+
+
+def _newest(lines: list[bytes], parse):
+    """parse() of the newest line it accepts, or None."""
+    for raw in reversed(lines):
+        try:
+            got = parse(raw)
+        except Exception:
+            got = None
+        if got:
+            return got
+    return None
+
+
+def _keep_newest(lines: list[bytes], line: bytes, parse) -> list[bytes]:
+    """Candidate lines for a "last wins" field, parsed only at the end so a
+    long scan doesn't json-parse every turn. When the list fills up, it
+    shrinks to the newest line that parses — never drops the answer."""
+    lines = lines + [line]
+    if len(lines) > CANDIDATES:
+        for raw in reversed(lines):
+            try:
+                ok = parse(raw)
+            except Exception:
+                ok = None
+            if ok:
+                return [raw]
+        return []
+    return lines
+
+
 class ClaudeTranscript:
     """What the hook takes from a Claude transcript: the latest /rename
     (`custom-title`), the first user prompt, and the last real assistant turn
@@ -269,17 +314,16 @@ class ClaudeTranscript:
         self.title: str | None = None
         self.first: str | None = None
         self.want_first = want_first
-        # Raw lines that may be the last assistant turn; parsed newest-first at
-        # the end, so a long scan doesn't json-parse every turn.
-        self._turns: list[bytes] = []
+        self._turns: list[bytes] = []   # candidates for the last real turn
 
     def line(self, line: bytes) -> None:
         if not line.startswith(b"{"):
             return
         if b'"custom-title"' in line:
             obj = _loads(line)
-            if isinstance(obj, dict) and obj.get("type") == "custom-title" and obj.get("customTitle"):
-                self.title = obj["customTitle"]
+            t = obj.get("customTitle") if isinstance(obj, dict) and obj.get("type") == "custom-title" else None
+            if isinstance(t, str) and t:
+                self.title = t
         if self.want_first and self.first is None and b'"user"' in line:
             obj = _loads(line)
             if isinstance(obj, dict) and obj.get("type") == "user":
@@ -294,22 +338,22 @@ class ClaudeTranscript:
                             self.first = (blk.get("text") or "")[:500]
                             break
         if b'"usage"' in line and b'"assistant"' in line:
-            self._turns.append(line)
-            if len(self._turns) > 16:
-                del self._turns[0]
+            self._turns = _keep_newest(self._turns, line, self._real_turn)
+
+    @staticmethod
+    def _real_turn(raw: bytes) -> tuple[dict, str] | None:
+        """(usage, model) if `raw` is a real model turn — not a `<synthetic>`
+        notice (see SYNTHETIC_MODEL)."""
+        obj = _loads(raw)
+        msg = obj.get("message") if isinstance(obj, dict) else None
+        if not isinstance(msg, dict) or not isinstance(msg.get("usage"), dict):
+            return None
+        if msg.get("model") == SYNTHETIC_MODEL:
+            return None
+        return msg["usage"], msg.get("model") or ""
 
     def last_turn(self) -> tuple[dict, str] | None:
-        """(usage, model) of the newest assistant turn that is a real model
-        turn — not a `<synthetic>` notice (see SYNTHETIC_MODEL)."""
-        for raw in reversed(self._turns):
-            obj = _loads(raw)
-            msg = obj.get("message") if isinstance(obj, dict) else None
-            if not isinstance(msg, dict) or not msg.get("usage"):
-                continue
-            if msg.get("model") == SYNTHETIC_MODEL:
-                continue
-            return msg["usage"], msg.get("model") or ""
-        return None
+        return _newest(self._turns, self._real_turn)
 
     def usage(self) -> tuple[int, int] | None:
         turn = self.last_turn()
@@ -318,16 +362,19 @@ class ClaudeTranscript:
         u, model = turn
         # Context "fullness" = input portion of the last assistant turn (= what
         # the model just had in its window), not the output it produced.
-        used = (
-            int(u.get("input_tokens") or 0)
-            + int(u.get("cache_creation_input_tokens") or 0)
-            + int(u.get("cache_read_input_tokens") or 0)
-        )
-        return used, model_limit(model)
+        try:
+            used = (
+                int(u.get("input_tokens") or 0)
+                + int(u.get("cache_creation_input_tokens") or 0)
+                + int(u.get("cache_read_input_tokens") or 0)
+            )
+        except (TypeError, ValueError):
+            return None
+        return used, model_limit(model if isinstance(model, str) else "")
 
     def model(self) -> str | None:
         turn = self.last_turn()
-        return (turn[1] or None) if turn else None
+        return turn[1] if turn and isinstance(turn[1], str) and turn[1] else None
 
 
 class CodexTranscript:
@@ -361,30 +408,42 @@ class CodexTranscript:
             if isinstance(msg, str) and msg.strip():
                 self.first = msg.strip()[:500]
         if b'"turn_context"' in line:
-            self._contexts = (self._contexts + [line])[-4:]
+            self._contexts = _keep_newest(self._contexts, line, self._model_of)
         if b'"token_count"' in line:
-            self._counts = (self._counts + [line])[-16:]
+            self._counts = _keep_newest(self._counts, line, self._count_of)
+
+    @staticmethod
+    def _model_of(raw: bytes) -> str | None:
+        obj = _loads(raw)
+        if isinstance(obj, dict) and obj.get("type") == "turn_context":
+            payload = obj.get("payload")
+            m = payload.get("model") if isinstance(payload, dict) else None
+            if isinstance(m, str) and m:
+                return m
+        return None
+
+    @staticmethod
+    def _count_of(raw: bytes) -> tuple[int, int] | None:
+        obj = _loads(raw)
+        payload = obj.get("payload") if isinstance(obj, dict) else None
+        info = payload.get("info") if isinstance(payload, dict) else None
+        if not isinstance(info, dict):
+            return None
+        # last_token_usage is per-turn (current context fullness);
+        # total_token_usage is cumulative across the session — wrong metric.
+        last = info.get("last_token_usage")
+        used = last.get("input_tokens") if isinstance(last, dict) else None
+        limit = info.get("model_context_window")
+        try:
+            return (int(used), int(limit)) if used is not None and limit is not None else None
+        except (TypeError, ValueError):
+            return None
 
     def model(self) -> str | None:
-        for raw in reversed(self._contexts):
-            obj = _loads(raw)
-            if isinstance(obj, dict) and obj.get("type") == "turn_context":
-                m = (obj.get("payload") or {}).get("model")
-                if isinstance(m, str) and m:
-                    return m
-        return None
+        return _newest(self._contexts, self._model_of)
 
     def usage(self) -> tuple[int, int] | None:
-        for raw in reversed(self._counts):
-            obj = _loads(raw)
-            info = (((obj.get("payload") or {}).get("info")) or {}) if isinstance(obj, dict) else {}
-            # last_token_usage is per-turn (current context fullness);
-            # total_token_usage is cumulative across the session — wrong metric.
-            last = info.get("last_token_usage") or {}
-            used, limit = last.get("input_tokens"), info.get("model_context_window")
-            if used is not None and limit is not None:
-                return int(used), int(limit)
-        return None
+        return _newest(self._counts, self._count_of)
 
 
 def _scan_whole(path: str, reader):
@@ -551,7 +610,9 @@ def main() -> int:
     if state_file.exists():
         try:
             state = json.loads(state_file.read_text())
-        except json.JSONDecodeError:
+        except (OSError, ValueError):
+            state = {}
+        if not isinstance(state, dict):
             state = {}
 
     # Status mapping. Special case: a "Notification" event whose message is
@@ -594,7 +655,9 @@ def main() -> int:
         state.pop("herdr_pane_id", None)
     if transcript_path:
         state["transcript_path"] = transcript_path
-    if payload.get("model"):
+    # The payload's `model` is unreliable (some sessions never carry it); the
+    # transcript's, set below, wins. The payload fills in until it has one.
+    if payload.get("model") and not state.get("model"):
         state["model"] = payload["model"]
 
     if event == "Notification":
@@ -613,33 +676,11 @@ def main() -> int:
     # runs; the transcript content barely changes between them, so re-parsing
     # is wasted work).
     if transcript_path and event not in LIGHT_EVENTS:
-        want_first = not state.get("first_prompt")
-        reader = (CodexTranscript(want_first) if args.agent == "codex"
-                  else ClaudeTranscript(want_first))
-        scan = scan_transcript(transcript_path, state.get("_scan"), reader.line)
-        if scan:
-            state["_scan"] = scan
-        # Each field below comes from the bytes read just now; when they don't
-        # carry it, the value from an earlier event stays.
-        usage = reader.usage()
-        if usage:
-            state["context_tokens"], state["context_limit"] = usage
-        # Authoritative model from the transcript (the hook payload's `model`
-        # is unreliable — some sessions never carry it).
-        model = reader.model()
-        if model:
-            state["model"] = model
-        if args.agent == "codex":
-            # Codex names sessions via /rename: the central index first (newer
-            # Codex), else the in-transcript event (older). Checked on every
-            # non-light event so renames propagate quickly.
-            tname = codex_index_name(transcript_path) or reader.thread_name
-            if tname:
-                state["name"] = tname
-        elif reader.title:
-            state["name"] = reader.title
-        if reader.first and want_first:
-            state["first_prompt"] = reader.first
+        # A surprise in here must not cost the status update below.
+        try:
+            read_transcript(state, transcript_path, args.agent)
+        except Exception:
+            log_error()
 
     # Push session name to the terminal title via OSC 0/2. Claude's `/rename`
     # only updates the transcript's `custom-title`; it doesn't emit an OSC
@@ -679,7 +720,7 @@ def main() -> int:
             with open(tty_path, "w") as tty:
                 tty.write(f"\033]0;{title}\007")
             state["_tab_title"] = title
-        except OSError:
+        except (OSError, UnicodeError):
             pass  # terminal already gone, or a headless invocation
 
     # Atomic write. The temp name is per process: parallel tool calls fire
@@ -687,7 +728,9 @@ def main() -> int:
     # renamed away under the second writer (FileNotFoundError).
     tmp = state_file.with_name(f"{state_file.name}.{os.getpid()}.tmp")
     try:
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        # ASCII-only: a lone surrogate (half an emoji cut off) can't be encoded
+        # as UTF-8 and would lose the whole write.
+        tmp.write_text(json.dumps(state, ensure_ascii=True, indent=2))
         tmp.replace(state_file)
     finally:
         tmp.unlink(missing_ok=True)
@@ -695,21 +738,57 @@ def main() -> int:
     return 0
 
 
+def read_transcript(state: dict, transcript_path: str, agent: str) -> None:
+    """Update name / first_prompt / model / context from what was appended to
+    the transcript since the last event (see scan_transcript)."""
+    want_first = not state.get("first_prompt")
+    reader = CodexTranscript(want_first) if agent == "codex" else ClaudeTranscript(want_first)
+    scan = scan_transcript(transcript_path, state.get("_scan"), reader.line)
+    if scan is None:
+        return      # unreadable, or failed partway: keep what we had
+    state["_scan"] = scan
+    # Each field comes from the bytes read just now; when they don't carry
+    # it, the value from an earlier event stays.
+    usage = reader.usage()
+    if usage:
+        state["context_tokens"], state["context_limit"] = usage
+    model = reader.model()
+    if model:
+        state["model"] = model
+    if agent == "codex":
+        # Codex names sessions via /rename: the central index first (newer
+        # Codex), else the in-transcript event (older). Checked on every
+        # non-light event so renames propagate quickly.
+        tname = codex_index_name(transcript_path) or reader.thread_name
+        if tname:
+            state["name"] = tname
+    elif reader.title:
+        state["name"] = reader.title
+    if reader.first and want_first:
+        state["first_prompt"] = reader.first
+
+
+def log_error() -> None:
+    """Append the current exception to ~/.watchfire/hook.log; never raises."""
+    try:
+        import traceback
+        log = Path.home() / ".watchfire" / "hook.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as f:
+            f.write(f"[{time.strftime('%H:%M:%S')}] error\n{traceback.format_exc()}")
+    except Exception:
+        pass
+
+
 def run() -> int:
     """main(), but nothing escapes into the agent: this hook runs in every
-    session on the machine, and a traceback there is noise in someone's chat.
+    session on the machine, and a traceback there is noise in someone's chat
+    (a non-zero exit, e.g. argparse's on a bad --agent, can even block it).
     Failures go to ~/.watchfire/hook.log instead."""
     try:
         return main()
-    except Exception:
-        try:
-            import traceback
-            log = Path.home() / ".watchfire" / "hook.log"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with log.open("a") as f:
-                f.write(f"[{time.strftime('%H:%M:%S')}] error\n{traceback.format_exc()}")
-        except Exception:
-            pass
+    except BaseException:
+        log_error()
         return 0
 
 
