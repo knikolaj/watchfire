@@ -138,3 +138,100 @@ def test_nothing_escapes_into_the_agent(monkeypatch, isolated_home):
     assert emit_state.run() == 0
     log = (isolated_home / ".watchfire" / "hook.log").read_text()
     assert "RuntimeError: kaboom" in log
+
+
+# --- robustness (review findings) ---------------------------------------------------
+
+def _claude_payload(fp, event="UserPromptSubmit"):
+    return {"session_id": "s-rob", "hook_event_name": event, "cwd": "/x",
+            "prompt": "p", "transcript_path": str(fp)}
+
+
+def _turn(n, model="claude-opus-4-7"):
+    return _line({"type": "assistant", "message": {"model": model, "usage": {"input_tokens": n}}})
+
+
+def test_malformed_scan_record_restarts_from_zero(run_hook, state_dir, tmp_path):
+    fp = tmp_path / "t.jsonl"
+    fp.write_text(_line({"type": "user", "message": {"content": "hi"}}) + _turn(10))
+    run_hook(_claude_payload(fp))
+    sf = state_dir / "s-rob.json"
+    for bad_sig in (5, ["a"], "zz", "00" * 1000, None):
+        st = json.loads(sf.read_text())
+        st["_scan"]["sig"] = bad_sig
+        st["status"] = "done"
+        sf.write_text(json.dumps(st))
+        s = run_hook(_claude_payload(fp))
+        assert s["status"] == "working", bad_sig
+        assert s["context_tokens"] == 10
+        assert isinstance(s["_scan"]["sig"], str) and s["_scan"]["offset"] == fp.stat().st_size
+
+
+def test_an_odd_transcript_line_is_skipped_and_status_still_written(run_hook, tmp_path):
+    fp = tmp_path / "t.jsonl"
+    fp.write_text(
+        _line({"type": "user", "message": {"content": "hi"}})
+        + _line({"type": "assistant", "message": {"model": "m", "usage": "not a dict"}})
+        + _line({"type": "assistant", "message": {"model": "claude-opus-4-7", "usage": {"input_tokens": "NaN"}}})
+        + "[" * 100_000 + "\n"        # nests too deep for json
+        + _line({"type": "custom-title", "customTitle": {"not": "a string"}})
+        + _turn(42)
+    )
+    s = run_hook(_claude_payload(fp))
+    assert s["status"] == "working"
+    assert s["context_tokens"] == 42
+    assert "name" not in s
+    assert s["_scan"]["offset"] == fp.stat().st_size
+
+
+def test_real_turn_survives_many_lookalike_lines(run_hook, tmp_path):
+    fp = tmp_path / "t.jsonl"
+    synthetic = _line({"type": "assistant", "message": {"model": "<synthetic>", "usage": {"input_tokens": 0}}})
+    fp.write_text(_turn(500, "claude-opus-4-8") + synthetic * 40)
+    s = run_hook(_claude_payload(fp))
+    assert s["context_tokens"] == 500
+    assert s["model"] == "claude-opus-4-8"
+
+
+def test_transcript_model_wins_over_payload(run_hook, tmp_path):
+    fp = tmp_path / "t.jsonl"
+    fp.write_text(_turn(1, "claude-opus-4-8"))
+    run_hook(_claude_payload(fp))
+    s = run_hook({**_claude_payload(fp, "SessionStart"), "model": "claude-opus-4-8[1m]"})
+    assert s["model"] == "claude-opus-4-8"
+
+
+def test_codex_rollout_is_followed_incrementally(run_hook, tmp_path):
+    fp = tmp_path / "rollout-2026-01-01T00-00-00-0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000.jsonl"
+    meta = _line({"type": "session_meta", "payload": {"cwd": "/x"}})
+    user = _line({"type": "event_msg", "payload": {"type": "user_message", "message": "do it"}})
+    ctx = lambda m: _line({"type": "turn_context", "payload": {"model": m}})
+    count = lambda n: _line({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "last_token_usage": {"input_tokens": n}, "model_context_window": 400000}}})
+    fp.write_text(meta + user + ctx("gpt-a") + count(10))
+    payload = {"session_id": "s-cx", "hook_event_name": "UserPromptSubmit", "cwd": "/x",
+               "prompt": "p", "transcript_path": str(fp)}
+    s1 = run_hook(payload, agent="codex")
+    assert (s1["first_prompt"], s1["model"], s1["context_tokens"]) == ("do it", "gpt-a", 10)
+    with fp.open("a") as f:
+        f.write(ctx("gpt-b") + count(77)
+                + _line({"type": "event_msg", "payload": {"type": "thread_name_updated", "thread_name": "Renamed"}}))
+    s2 = run_hook({**payload, "hook_event_name": "Stop"}, agent="codex")
+    assert (s2["model"], s2["context_tokens"], s2["name"], s2["first_prompt"]) == ("gpt-b", 77, "Renamed", "do it")
+
+
+def test_bad_state_file_and_lone_surrogate_do_not_block_the_write(run_hook, state_dir, tmp_path):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "s-rob.json").write_text("[]")
+    fp = tmp_path / "t.jsonl"
+    fp.write_text(_line({"type": "user", "message": {"content": "half an emoji \ud83d"}}))
+    s = run_hook(_claude_payload(fp))
+    assert s["status"] == "working"
+    assert s["first_prompt"].startswith("half an emoji")
+
+
+def test_bad_agent_flag_exits_zero(monkeypatch, isolated_home):
+    import io
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    monkeypatch.setattr("sys.argv", ["emit_state.py", "--agent", "nonsense"])
+    assert emit_state.run() == 0

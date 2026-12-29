@@ -7,6 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
+import fssync from "node:fs";
 import path from "node:path";
 import os from "node:os";
 
@@ -284,4 +285,18 @@ test("pruneOrphanedSessions drops a quiet session whose folder is gone, never a 
   });
   assert.deepEqual(await listSessionIds(dir), ["busy-gone", "done-here", "wait-gone"]);
   assert.deepEqual(reasons, [["done-gone", "its folder /w/foo-t34 no longer exists"]]);
+});
+
+test("pruneStaleTemps removes only old hook temp files", async () => {
+  const { pruneStaleTemps } = await import("../../server/prune.js");
+  const dir = fssync.mkdtempSync(path.join(os.tmpdir(), "wf-tmp-"));
+  const old = path.join(dir, "a.json.123.tmp");
+  const fresh = path.join(dir, "b.json.456.tmp");
+  const state = path.join(dir, "a.json");
+  for (const f of [old, fresh, state]) fssync.writeFileSync(f, "{}");
+  const hourAgo = new Date(Date.now() - 3600_000);
+  fssync.utimesSync(old, hourAgo, hourAgo);
+  fssync.utimesSync(state, hourAgo, hourAgo);
+  assert.equal(await pruneStaleTemps(dir), 1);
+  assert.deepEqual(fssync.readdirSync(dir).sort(), ["a.json", "b.json.456.tmp"]);
 });

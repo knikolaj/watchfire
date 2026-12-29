@@ -207,3 +207,25 @@ export async function pruneSupersededSessions(stateDir, opts = {}) {
   }
   return removed;
 }
+
+/** Delete temp files a hook left behind (`<id>.json.<pid>.tmp`): written
+ *  just before the atomic rename, so one older than `maxAgeMs` belongs to a
+ *  hook that was killed in between. Returns how many were removed. */
+export async function pruneStaleTemps(stateDir, opts = {}) {
+  const maxAgeMs = opts.maxAgeMs ?? 10 * 60 * 1000;
+  const now = opts.now ?? Date.now();
+  let names;
+  try { names = await fs.readdir(stateDir); } catch { return 0; }
+  let removed = 0;
+  for (const n of names) {
+    if (!n.endsWith(".tmp")) continue;
+    const fp = path.join(stateDir, n);
+    try {
+      const st = await fs.stat(fp);
+      if (now - st.mtimeMs < maxAgeMs) continue;
+      await fs.unlink(fp);
+      removed++;
+    } catch {}
+  }
+  return removed;
+}
